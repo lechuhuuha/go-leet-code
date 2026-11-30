@@ -15,6 +15,12 @@ type RetryQueue struct {
 	items []RetryItem
 }
 
+func NewRetryQueue(items []RetryItem) *RetryQueue {
+	return &RetryQueue{
+		items: items,
+	}
+}
+
 func (q *RetryQueue) Len() int {
 	return len(q.items)
 }

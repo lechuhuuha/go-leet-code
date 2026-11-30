@@ -1,6 +1,7 @@
 package main
 
 import (
+	"container/heap"
 	"context"
 	"fmt"
 	"slices"
@@ -169,10 +170,7 @@ func (s *Scheduler) RetryReady(customerID string) bool {
 		return false
 	}
 
-	if len(s.pending[customerID]) == 0 {
-		return false
-	}
-	if s.processingCustomers[customerID] || slices.Contains(s.ready, customerID) {
+	if len(s.pending[customerID]) == 0 || slices.Contains(s.ready, customerID) {
 		return false
 	}
 
@@ -328,6 +326,68 @@ func RunScheduler(
 
 	}
 	wg.Wait()
+}
+
+func RunRetryScheduler(
+	ctx context.Context,
+	incoming <-chan RetryItem,
+	scheduler *Scheduler,
+) {
+	retryQueue := NewRetryQueue([]RetryItem{})
+	heap.Init(retryQueue)
+	timer := time.NewTimer(time.Hour)
+	timer.Stop()
+	defer timer.Stop()
+
+	var timerCh <-chan time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case item, ok := <-incoming:
+			if !ok {
+				return
+			}
+			heap.Push(retryQueue, item)
+
+			timerCh = resetRetryTimer(timer, retryQueue)
+
+		case <-timerCh:
+			now := time.Now()
+
+			for retryQueue.Len() > 0 && !retryQueue.items[0].RetryAt.After(now) {
+				if ctx.Err() != nil {
+					return
+				}
+
+				item := heap.Pop(retryQueue).(RetryItem)
+				scheduler.RetryReady(item.CustomerID)
+			}
+
+			timerCh = resetRetryTimer(timer, retryQueue)
+		}
+	}
+}
+
+func resetRetryTimer(timer *time.Timer, retryQueue *RetryQueue) <-chan time.Time {
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+
+	if retryQueue.Len() == 0 {
+		return nil
+	}
+
+	duration := time.Until(retryQueue.items[0].RetryAt)
+	if duration < 0 {
+		duration = 0
+	}
+
+	timer.Reset(duration)
+	return timer.C
 }
 
 func UseScheduler() {
@@ -545,4 +605,133 @@ func useRetryReady() {
 	s.Submit(Job{CustomerID: "B", OrderID: 101})
 
 	// TODO: implement the sequence below.
+}
+
+func useRunRetryScheduler(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+
+	scheduler := NewScheduler()
+	incoming := make(chan RetryItem, 4)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+
+	go func() {
+		defer wg.Done()
+		RunRetryScheduler(ctx, incoming, scheduler)
+	}()
+
+	defer func() {
+		cancel()
+		wg.Wait()
+	}()
+
+	// Prepare three failed orders.
+	jobs := []Job{
+		{CustomerID: "A", OrderID: 1},
+		{CustomerID: "C", OrderID: 201},
+		{CustomerID: "B", OrderID: 101},
+	}
+
+	for _, job := range jobs {
+		scheduler.Submit(job)
+	}
+
+	for range jobs {
+		job, ok := scheduler.Next()
+		if !ok || !scheduler.Nack(job) {
+			fmt.Println("FAIL: Could not prepare failed orders")
+			return
+		}
+	}
+
+	// Submit retries in an order different from their deadlines.
+	start := time.Now()
+
+	incoming <- RetryItem{
+		CustomerID: "A",
+		OrderID:    1,
+		Attempt:    1,
+		RetryAt:    start.Add(300 * time.Millisecond),
+	}
+
+	incoming <- RetryItem{
+		CustomerID: "C",
+		OrderID:    201,
+		Attempt:    1,
+		RetryAt:    start.Add(200 * time.Millisecond),
+	}
+
+	incoming <- RetryItem{
+		CustomerID: "B",
+		OrderID:    101,
+		Attempt:    1,
+		RetryAt:    start.Add(100 * time.Millisecond),
+	}
+
+	// Expected deadline order: B -> C -> A.
+	expected := []string{"B", "C", "A"}
+
+	for _, customerID := range expected {
+		job, ok := scheduler.WaitNext(ctx)
+		if !ok {
+			fmt.Printf("FAIL: Timeout waiting for %s\n", customerID)
+			return
+		}
+
+		fmt.Printf(
+			"Retry customer=%s order=%d elapsed=%v\n",
+			job.CustomerID,
+			job.OrderID,
+			time.Since(start).Round(time.Millisecond),
+		)
+
+		if job.CustomerID != customerID {
+			fmt.Printf(
+				"FAIL: Expected %s, got %s\n",
+				customerID,
+				job.CustomerID,
+			)
+			return
+		}
+
+		if !scheduler.Ack(job) {
+			fmt.Println("FAIL: ACK failed")
+			return
+		}
+	}
+
+	fmt.Println("PASS: All retries activated in deadline order")
+
+	// Verify a new retry works after the queue becomes empty.
+	scheduler.Submit(Job{
+		CustomerID: "D",
+		OrderID:    301,
+	})
+
+	job, ok := scheduler.Next()
+	if !ok || !scheduler.Nack(job) {
+		fmt.Println("FAIL: Could not prepare D retry")
+		return
+	}
+
+	incoming <- RetryItem{
+		CustomerID: "D",
+		OrderID:    301,
+		Attempt:    1,
+		RetryAt:    time.Now().Add(150 * time.Millisecond),
+	}
+
+	job, ok = scheduler.WaitNext(ctx)
+	if !ok || job.CustomerID != "D" {
+		fmt.Println("FAIL: New retry did not activate")
+		return
+	}
+
+	if !scheduler.Ack(job) {
+		fmt.Println("FAIL: D acknowledgment failed")
+		return
+	}
+
+	fmt.Println("PASS: New retry works after queue becomes empty")
 }
