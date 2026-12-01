@@ -14,5 +14,10 @@ func main() {
 	// useWaitNext(ctx)
 	// useConcurrentScheduler(ctx)
 	// useRunScheduler(ctx)
-	useRunRetryScheduler(ctx)
+	// useRunRetryScheduler(ctx)
+	// useRunSchedulerWithRetry(ctx)
+	// useRetryAttemptCount(ctx)
+	// useFailAfterMaxRetries(ctx)
+	// useRetryBackoff(ctx)
+	useRetryBackoffIntegration(ctx)
 }

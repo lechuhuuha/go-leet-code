@@ -3,12 +3,15 @@ package main
 import (
 	"container/heap"
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 )
+
+const maxRetries = 3
 
 type Job struct {
 	RequestID  string
@@ -17,16 +20,15 @@ type Job struct {
 }
 
 type Scheduler struct {
-	mu         sync.Mutex
-	pending    map[string][]Job
-	ready      ReadySlice
-	processing map[int]Job // OrderID -> claimed job
-
-	processingCustomers map[string]bool
-
-	retryWaiting map[string]bool
-
-	notify chan struct{}
+	mu                  sync.Mutex
+	pending             map[string][]Job
+	ready               ReadySlice
+	processing          map[int]Job     // OrderID -> claimed job
+	processingCustomers map[string]bool // CustomerID -> is processing
+	retryWaiting        map[string]bool // CustomerID -> is wait to retry
+	notify              chan struct{}
+	retryCounts         map[int]int // OrderID -> retry count
+	failed              map[int]Job // OrderID -> permanently failed job
 }
 
 type ReadySlice []string
@@ -65,6 +67,8 @@ func NewScheduler() *Scheduler {
 		processing:          make(map[int]Job),
 		processingCustomers: map[string]bool{},
 		retryWaiting:        make(map[string]bool),
+		retryCounts:         make(map[int]int),
+		failed:              make(map[int]Job),
 	}
 }
 
@@ -222,7 +226,7 @@ func (s *Scheduler) Ack(job Job) bool {
 
 	delete(s.processing, orderID)
 	delete(s.processingCustomers, customerID)
-
+	delete(s.retryCounts, orderID)
 	if len(s.pending[customerID]) > 0 {
 		// if this customer A finished process order A
 		// and there is still order from this customer, we add it into the ready slice
@@ -246,6 +250,7 @@ func (s *Scheduler) Nack(job Job) bool {
 
 	delete(s.processing, orderID)
 
+	s.retryCounts[orderID]++
 	// Requeue at the front to preserve strict FIFO.
 	// make sure that orders of the customer will be process FIFO
 	s.pending[customerID] = append(
@@ -257,11 +262,37 @@ func (s *Scheduler) Nack(job Job) bool {
 	return true
 }
 
+func (s *Scheduler) Fail(job Job) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	claimedJob, ok := s.processing[job.OrderID]
+	if !ok {
+		return false
+	}
+	customerID := claimedJob.CustomerID
+	orderID := claimedJob.OrderID
+	delete(s.processing, orderID)
+	delete(s.retryWaiting, customerID)
+
+	s.failed[orderID] = claimedJob
+
+	return true
+}
+
+func (s *Scheduler) RetryCount(orderID int) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.retryCounts[orderID]
+}
+
 func RunScheduler(
 	ctx context.Context,
 	scheduler *Scheduler,
 	sem *unboundedSemaphore,
 	workers int,
+	incoming chan<- RetryItem,
 	fn func(context.Context, Job) error,
 ) {
 	wg := sync.WaitGroup{}
@@ -310,12 +341,36 @@ func RunScheduler(
 					// This ensures sem.Release() executes whenever fn returns, including during panic unwinding.
 					// An unrecovered panic would still terminate the program.
 					func() {
-						defer sem.Release()
+						err := func() error {
+							defer sem.Release()
+							return fn(ctx, job)
+						}()
 
-						err := fn(ctx, job)
 						if err != nil {
 							fmt.Printf("Order %d failed: %v\n", job.OrderID, err)
-							scheduler.Nack(job)
+							if scheduler.RetryCount(job.OrderID) >= maxRetries {
+								if !scheduler.Fail(job) {
+									fmt.Printf("Failed to mark order %d as FAILED\n", job.OrderID)
+								}
+								return
+							}
+
+							if !scheduler.Nack(job) {
+								return
+							}
+
+							retryItem := RetryItem{
+								CustomerID: job.CustomerID,
+								OrderID:    job.OrderID,
+								Attempt:    scheduler.RetryCount(job.OrderID),
+								RetryAt:    time.Now().Add(retryDelay(scheduler.RetryCount(job.OrderID))),
+							}
+							// need to release semaphore before send retry item to avoid block the release
+							select {
+							case <-ctx.Done():
+								return
+							case incoming <- retryItem:
+							}
 							return
 						}
 						scheduler.Ack(job)
@@ -336,7 +391,6 @@ func RunRetryScheduler(
 	retryQueue := NewRetryQueue([]RetryItem{})
 	heap.Init(retryQueue)
 	timer := time.NewTimer(time.Hour)
-	timer.Stop()
 	defer timer.Stop()
 
 	var timerCh <-chan time.Time
@@ -381,10 +435,7 @@ func resetRetryTimer(timer *time.Timer, retryQueue *RetryQueue) <-chan time.Time
 		return nil
 	}
 
-	duration := time.Until(retryQueue.items[0].RetryAt)
-	if duration < 0 {
-		duration = 0
-	}
+	duration := max(time.Until(retryQueue.items[0].RetryAt), 0)
 
 	timer.Reset(duration)
 	return timer.C
@@ -551,8 +602,9 @@ func useRunScheduler(ctx context.Context) {
 	var completed atomic.Int32
 	var active atomic.Int32
 	var maxObserved atomic.Int32
+	incoming := make(chan RetryItem, 10)
 
-	RunScheduler(ctx, scheduler, sem, 5,
+	RunScheduler(ctx, scheduler, sem, 5, incoming,
 		func(ctx context.Context, job Job) error {
 			current := active.Add(1)
 			defer active.Add(-1)
@@ -595,16 +647,6 @@ func useRunScheduler(ctx context.Context) {
 		len(jobs),
 		maxObserved.Load(),
 	)
-}
-
-func useRetryReady() {
-	s := NewScheduler()
-
-	s.Submit(Job{CustomerID: "A", OrderID: 1})
-	s.Submit(Job{CustomerID: "A", OrderID: 2})
-	s.Submit(Job{CustomerID: "B", OrderID: 101})
-
-	// TODO: implement the sequence below.
 }
 
 func useRunRetryScheduler(ctx context.Context) {
@@ -734,4 +776,439 @@ func useRunRetryScheduler(ctx context.Context) {
 	}
 
 	fmt.Println("PASS: New retry works after queue becomes empty")
+}
+
+func useRunSchedulerWithRetry(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	scheduler := NewScheduler()
+	sem := NewUnboundedSemaphore(3)
+	incoming := make(chan RetryItem, 10)
+
+	var wg sync.WaitGroup
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		RunRetryScheduler(ctx, incoming, scheduler)
+	}()
+
+	jobs := []Job{
+		{CustomerID: "A", OrderID: 1},
+		{CustomerID: "A", OrderID: 2},
+		{CustomerID: "B", OrderID: 101},
+	}
+
+	for _, job := range jobs {
+		scheduler.Submit(job)
+	}
+
+	var a1Attempts atomic.Int32
+	var a1Completed atomic.Bool
+	var completed atomic.Int32
+
+	RunScheduler(
+		ctx,
+		scheduler,
+		sem,
+		3,
+		incoming,
+		func(ctx context.Context, job Job) error {
+			fmt.Printf(
+				"START customer=%s order=%d\n",
+				job.CustomerID,
+				job.OrderID,
+			)
+
+			if job.OrderID == 1 {
+				attempt := a1Attempts.Add(1)
+
+				if attempt == 1 {
+					fmt.Println("A1 failed on first attempt")
+					return errors.New("temporary database error")
+				}
+
+				a1Completed.Store(true)
+			}
+
+			// A2 must not execute before A1 succeeds.
+			if job.OrderID == 2 && !a1Completed.Load() {
+				return errors.New("FIFO violation: A2 before A1")
+			}
+
+			fmt.Printf("DONE order=%d\n", job.OrderID)
+
+			if completed.Add(1) == int32(len(jobs)) {
+				cancel()
+			}
+
+			return nil
+		},
+	)
+
+	wg.Wait()
+
+	fmt.Printf(
+		"Completed: %d/%d\nA1 attempts: %d\n",
+		completed.Load(),
+		len(jobs),
+		a1Attempts.Load(),
+	)
+
+	if completed.Load() == int32(len(jobs)) &&
+		a1Attempts.Load() == 2 {
+		fmt.Println("PASS: Automatic retry and FIFO")
+	} else {
+		fmt.Println("FAIL: Retry integration")
+	}
+}
+
+func useRetryAttemptCount(ctx context.Context) {
+	s := NewScheduler()
+
+	s.Submit(Job{CustomerID: "A", OrderID: 1})
+	s.Submit(Job{CustomerID: "A", OrderID: 2})
+
+	// A1 fails three times.
+	for attempt := 1; attempt <= 3; attempt++ {
+		if ctx.Err() != nil {
+			fmt.Println("FAIL: Context cancelled")
+			return
+		}
+
+		job, ok := s.Next()
+		if !ok || job.OrderID != 1 {
+			fmt.Println("FAIL: Expected A1")
+			return
+		}
+
+		if !s.Nack(job) {
+			fmt.Println("FAIL: NACK failed")
+			return
+		}
+
+		count := s.RetryCount(job.OrderID)
+
+		fmt.Printf(
+			"Order %d failed, retry count=%d\n",
+			job.OrderID,
+			count,
+		)
+
+		if count != attempt {
+			fmt.Println("FAIL: Incorrect retry count")
+			return
+		}
+
+		if !s.RetryReady("A") {
+			fmt.Println("FAIL: RetryReady failed")
+			return
+		}
+	}
+
+	// Fourth execution succeeds.
+	job, ok := s.Next()
+	if !ok || job.OrderID != 1 {
+		fmt.Println("FAIL: Expected A1 retry")
+		return
+	}
+
+	if !s.Ack(job) {
+		fmt.Println("FAIL: ACK failed")
+		return
+	}
+
+	if s.RetryCount(1) != 0 {
+		fmt.Println("FAIL: Retry count not cleared")
+		return
+	}
+
+	// A2 should now be eligible, with its own count.
+	job, ok = s.Next()
+	if !ok || job.OrderID != 2 || s.RetryCount(2) != 0 {
+		fmt.Println("FAIL: A2 inherited A1 retry count")
+		return
+	}
+
+	s.Ack(job)
+
+	fmt.Println("PASS: Retry counts are tracked per order")
+}
+
+func useFailAfterMaxRetries(ctx context.Context) {
+	s := NewScheduler()
+
+	s.Submit(Job{CustomerID: "A", OrderID: 1})
+	s.Submit(Job{CustomerID: "A", OrderID: 2})
+
+	for attempt := 1; attempt <= maxRetries+1; attempt++ {
+		if ctx.Err() != nil {
+			fmt.Println("FAIL: Context cancelled")
+			return
+		}
+
+		job, ok := s.Next()
+		if !ok || job.OrderID != 1 {
+			fmt.Println("FAIL: Expected A1")
+			return
+		}
+
+		if s.RetryCount(job.OrderID) >= maxRetries {
+			if !s.Fail(job) {
+				fmt.Println("FAIL: Fail() returned false")
+				return
+			}
+			fmt.Println("A1 permanently failed")
+			break
+		}
+
+		if !s.Nack(job) {
+			fmt.Println("FAIL: Nack() returned false")
+			return
+		}
+
+		fmt.Printf(
+			"A1 retry count=%d\n",
+			s.RetryCount(job.OrderID),
+		)
+
+		if !s.RetryReady("A") {
+			fmt.Println("FAIL: RetryReady() returned false")
+			return
+		}
+	}
+
+	// Check terminal failure state.
+	s.mu.Lock()
+	failedJob, failed := s.failed[1]
+	s.mu.Unlock()
+
+	if !failed || failedJob.OrderID != 1 {
+		fmt.Println("FAIL: A1 not marked failed")
+		return
+	}
+	s.Submit(Job{CustomerID: "B", OrderID: 101})
+
+	// Customer A should be blocked, but B can still run.
+	job, ok := s.Next()
+	if !ok || job.OrderID != 101 {
+		fmt.Println("FAIL: Expected B1, A2 must remain blocked")
+		return
+	}
+
+	if !s.Ack(job) {
+		fmt.Println("FAIL: ACK B1")
+		return
+	}
+
+	if _, ok := s.Next(); ok {
+		fmt.Println("FAIL: A2 should remain blocked")
+		return
+	}
+
+	if s.RetryReady("A") {
+		fmt.Println("FAIL: Failed customer should not retry")
+		return
+	}
+
+	fmt.Println("PASS: Terminal failure and strict FIFO")
+}
+
+func retryDelay(attempt int) time.Duration {
+	if attempt >= 5 {
+		return time.Second
+	}
+
+	return 100 * time.Millisecond << (attempt - 1)
+}
+
+func useRetryBackoff(ctx context.Context) {
+	tests := []struct {
+		attempt  int
+		expected time.Duration
+	}{
+		{1, 100 * time.Millisecond},
+		{2, 200 * time.Millisecond},
+		{3, 400 * time.Millisecond},
+		{4, 800 * time.Millisecond},
+		{5, time.Second},
+		{6, time.Second},
+		{10, time.Second},
+		{20, time.Second},
+		{30, time.Second},
+		{40, time.Second},
+		{60, time.Second},
+		{100, time.Second},
+		{1000, time.Second},
+	}
+
+	for _, tt := range tests {
+		if ctx.Err() != nil {
+			fmt.Println("FAIL: Context cancelled")
+			return
+		}
+
+		actual := retryDelay(tt.attempt)
+
+		fmt.Printf(
+			"Attempt=%d Expected=%v Actual=%v\n",
+			tt.attempt,
+			tt.expected,
+			actual,
+		)
+
+		if actual != tt.expected {
+			fmt.Printf(
+				"FAIL: Incorrect delay for attempt %d\n",
+				tt.attempt,
+			)
+			return
+		}
+	}
+
+	fmt.Println("PASS: Exponential backoff")
+}
+
+func useRetryBackoffIntegration(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	scheduler := NewScheduler()
+	sem := NewUnboundedSemaphore(2)
+	incoming := make(chan RetryItem, 10)
+
+	scheduler.Submit(Job{CustomerID: "A", OrderID: 1})
+	scheduler.Submit(Job{CustomerID: "A", OrderID: 2})
+	scheduler.Submit(Job{CustomerID: "B", OrderID: 101})
+
+	var mu sync.Mutex
+	var attemptTimes []time.Time
+	var a2Executed atomic.Bool
+	var b1Completed atomic.Bool
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		RunRetryScheduler(ctx, incoming, scheduler)
+	}()
+
+	go func() {
+		defer wg.Done()
+
+		RunScheduler(
+			ctx,
+			scheduler,
+			sem,
+			3,
+			incoming,
+			func(ctx context.Context, job Job) error {
+				switch job.OrderID {
+				case 1:
+					mu.Lock()
+					attemptTimes = append(attemptTimes, time.Now())
+					attempt := len(attemptTimes)
+					mu.Unlock()
+
+					fmt.Printf("A1 execution=%d\n", attempt)
+					return errors.New("temporary database error")
+
+				case 2:
+					a2Executed.Store(true)
+					return nil
+
+				case 101:
+					b1Completed.Store(true)
+					fmt.Println("B1 succeeded")
+					return nil
+				}
+
+				return nil
+			},
+		)
+	}()
+
+	// Wait until A1 reaches its terminal FAILED state.
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+
+	permanentlyFailed := false
+
+waitLoop:
+	for {
+		select {
+		case <-ctx.Done():
+			break waitLoop
+
+		case <-ticker.C:
+			scheduler.mu.Lock()
+			_, permanentlyFailed = scheduler.failed[1]
+			scheduler.mu.Unlock()
+
+			if permanentlyFailed {
+				break waitLoop
+			}
+		}
+	}
+
+	cancel()
+	wg.Wait()
+
+	if !permanentlyFailed {
+		fmt.Println("FAIL: A1 did not reach FAILED state")
+		return
+	}
+
+	mu.Lock()
+	times := append([]time.Time(nil), attemptTimes...)
+	mu.Unlock()
+
+	if len(times) != maxRetries+1 {
+		fmt.Printf(
+			"FAIL: Expected %d executions, got %d\n",
+			maxRetries+1,
+			len(times),
+		)
+		return
+	}
+
+	// Verify actual delays between executions.
+	for i := 1; i < len(times); i++ {
+		elapsed := times[i].Sub(times[i-1])
+		expected := retryDelay(i)
+
+		fmt.Printf(
+			"Retry=%d Expected=%v Actual=%v\n",
+			i,
+			expected,
+			elapsed.Round(time.Millisecond),
+		)
+
+		// Allow a small measurement tolerance.
+		if elapsed < expected-10*time.Millisecond {
+			fmt.Printf("FAIL: Retry %d happened too early\n", i)
+			return
+		}
+	}
+
+	if a2Executed.Load() {
+		fmt.Println("FAIL: A2 ran before A1 was resolved")
+		return
+	}
+
+	if !b1Completed.Load() {
+		fmt.Println("FAIL: B1 did not complete")
+		return
+	}
+
+	if scheduler.RetryCount(1) != maxRetries {
+		fmt.Println("FAIL: Incorrect retry count")
+		return
+	}
+
+	fmt.Println("PASS: Exponential backoff and max retries")
+	fmt.Println("PASS: A2 remained blocked")
+	fmt.Println("PASS: B1 completed independently")
 }
