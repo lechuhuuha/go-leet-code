@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -175,6 +176,37 @@ func (s *Scheduler) RetryReady(customerID string) bool {
 	}
 
 	if len(s.pending[customerID]) == 0 || slices.Contains(s.ready, customerID) {
+		return false
+	}
+
+	delete(s.retryWaiting, customerID)
+	delete(s.processingCustomers, customerID)
+
+	s.ready.Push(customerID)
+
+	s.notifyLocked()
+
+	return true
+}
+func (s *Scheduler) RetryReadyItem(item RetryItem) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	customerID := item.CustomerID
+
+	if !s.retryWaiting[customerID] {
+		return false
+	}
+
+	if len(s.pending[customerID]) == 0 || s.pending[customerID][0].OrderID != item.OrderID {
+		return false
+	}
+
+	if item.Attempt != s.retryCounts[item.OrderID] {
+		return false
+	}
+
+	if slices.Contains(s.ready, customerID) {
 		return false
 	}
 
@@ -363,7 +395,7 @@ func RunScheduler(
 								CustomerID: job.CustomerID,
 								OrderID:    job.OrderID,
 								Attempt:    scheduler.RetryCount(job.OrderID),
-								RetryAt:    time.Now().Add(retryDelay(scheduler.RetryCount(job.OrderID))),
+								RetryAt:    time.Now().Add(retryDelayWithJitter(scheduler.RetryCount(job.OrderID))),
 							}
 							// need to release semaphore before send retry item to avoid block the release
 							select {
@@ -1023,6 +1055,14 @@ func retryDelay(attempt int) time.Duration {
 	return 100 * time.Millisecond << (attempt - 1)
 }
 
+func retryDelayWithJitter(attempt int) time.Duration {
+	baseDelay := retryDelay(attempt)
+	halfDelay := baseDelay / 2
+	jitteredDelay := rand.Int63n(int64(halfDelay)+1) + int64(halfDelay)
+
+	return time.Duration(jitteredDelay)
+}
+
 func useRetryBackoff(ctx context.Context) {
 	tests := []struct {
 		attempt  int
@@ -1185,9 +1225,10 @@ waitLoop:
 			expected,
 			elapsed.Round(time.Millisecond),
 		)
+		minDelay := expected / 2
 
 		// Allow a small measurement tolerance.
-		if elapsed < expected-10*time.Millisecond {
+		if elapsed < minDelay-10*time.Millisecond {
 			fmt.Printf("FAIL: Retry %d happened too early\n", i)
 			return
 		}
@@ -1211,4 +1252,173 @@ waitLoop:
 	fmt.Println("PASS: Exponential backoff and max retries")
 	fmt.Println("PASS: A2 remained blocked")
 	fmt.Println("PASS: B1 completed independently")
+}
+
+func useRetryJitter(ctx context.Context) {
+	attempts := []int{1, 2, 3, 4, 5, 10, 100}
+
+	for _, attempt := range attempts {
+		base := retryDelay(attempt)
+		minDelay := base / 2
+
+		observed := make(map[time.Duration]bool)
+
+		for i := 0; i < 100; i++ {
+			if ctx.Err() != nil {
+				fmt.Println("FAIL: Context cancelled")
+				return
+			}
+
+			actual := retryDelayWithJitter(attempt)
+
+			if actual < minDelay || actual > base {
+				fmt.Printf(
+					"FAIL: Attempt=%d, delay=%v, expected range=[%v,%v]\n",
+					attempt, actual, minDelay, base,
+				)
+				return
+			}
+
+			observed[actual] = true
+
+			if i < 3 {
+				fmt.Printf(
+					"Attempt=%d Base=%v Jittered=%v\n",
+					attempt, base, actual,
+				)
+			}
+		}
+
+		if len(observed) < 2 {
+			fmt.Printf("FAIL: No variation for attempt %d\n", attempt)
+			return
+		}
+	}
+
+	fmt.Println("PASS: Jitter stays within limits and varies")
+}
+
+func useRetryChannelBackpressure(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	incoming := make(chan RetryItem, 1)
+
+	// Fill the channel.
+	incoming <- RetryItem{OrderID: 1}
+
+	sent := make(chan bool, 1)
+
+	go func() {
+		select {
+		case <-ctx.Done():
+			sent <- false
+
+		case incoming <- RetryItem{OrderID: 2}:
+			sent <- true
+		}
+	}()
+
+	// Check whether the second send is blocked.
+	select {
+	case <-sent:
+		fmt.Println("FAIL: Second send should be blocked")
+		return
+
+	case <-time.After(50 * time.Millisecond):
+		fmt.Println("PASS: Worker blocked because channel is full")
+	}
+
+	// Retry scheduler consumes an item.
+	item := <-incoming
+	fmt.Printf("Consumed OrderID=%d\n", item.OrderID)
+
+	// The blocked sender should now proceed.
+	select {
+	case ok := <-sent:
+		if !ok {
+			fmt.Println("FAIL: Sender was cancelled")
+			return
+		}
+
+	case <-ctx.Done():
+		fmt.Println("FAIL: Sender did not resume")
+		return
+	}
+
+	item = <-incoming
+	if item.OrderID != 2 {
+		fmt.Println("FAIL: Expected OrderID=2")
+		return
+	}
+
+	fmt.Printf("Consumed OrderID=%d\n", item.OrderID)
+	fmt.Println("PASS: Backpressure without losing retry items")
+}
+
+func useRetryReadyItemValidation(ctx context.Context) {
+	s := NewScheduler()
+
+	s.Submit(Job{CustomerID: "A", OrderID: 1})
+	s.Submit(Job{CustomerID: "A", OrderID: 2})
+
+	job, ok := s.Next()
+	if !ok || !s.Nack(job) {
+		fmt.Println("FAIL: Could not NACK A1")
+		return
+	}
+
+	// Pending queue: [A1, A2]
+	// A1 retry count: 1
+	// A2 retry count: 0
+
+	// Wrong order ID, even though attempt matches A2's count.
+	wrongItem := RetryItem{
+		CustomerID: "A",
+		OrderID:    2,
+		Attempt:    0,
+	}
+
+	if s.RetryReadyItem(wrongItem) {
+		fmt.Println("FAIL: Wrong OrderID accepted")
+		return
+	}
+
+	fmt.Println("PASS: Wrong OrderID rejected")
+
+	// Correct retry item.
+	correctItem := RetryItem{
+		CustomerID: "A",
+		OrderID:    1,
+		Attempt:    1,
+	}
+
+	if !s.RetryReadyItem(correctItem) {
+		fmt.Println("FAIL: Correct retry rejected")
+		return
+	}
+
+	job, ok = s.Next()
+	if !ok || job.OrderID != 1 {
+		fmt.Println("FAIL: Expected A1")
+		return
+	}
+
+	if !s.Ack(job) {
+		fmt.Println("FAIL: ACK A1")
+		return
+	}
+
+	job, ok = s.Next()
+	if !ok || job.OrderID != 2 {
+		fmt.Println("FAIL: Expected A2")
+		return
+	}
+
+	if !s.Ack(job) {
+		fmt.Println("FAIL: ACK A2")
+		return
+	}
+
+	fmt.Println("PASS: Strict FIFO preserved")
 }

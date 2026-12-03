@@ -20,4 +20,7 @@ func main() {
 	// useFailAfterMaxRetries(ctx)
 	// useRetryBackoff(ctx)
 	useRetryBackoffIntegration(ctx)
+	// useRetryJitter(ctx)
+	// useRetryChannelBackpressure(ctx)
+	useRetryReadyItemValidation(ctx)
 }
