@@ -19,8 +19,11 @@ func main() {
 	// useRetryAttemptCount(ctx)
 	// useFailAfterMaxRetries(ctx)
 	// useRetryBackoff(ctx)
-	useRetryBackoffIntegration(ctx)
+	// useRetryBackoffIntegration(ctx)
 	// useRetryJitter(ctx)
 	// useRetryChannelBackpressure(ctx)
-	useRetryReadyItemValidation(ctx)
+	// useRetryReadyItemValidation(ctx)
+	// useRetryDeadlineEnforcement(ctx)
+	useCancelWaitingRetry(ctx)
+	useCancelWaitingRetryNoPending(ctx)
 }

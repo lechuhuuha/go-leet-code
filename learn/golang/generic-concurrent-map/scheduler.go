@@ -22,11 +22,11 @@ type Job struct {
 
 type Scheduler struct {
 	mu                  sync.Mutex
-	pending             map[string][]Job
-	ready               ReadySlice
-	processing          map[int]Job     // OrderID -> claimed job
-	processingCustomers map[string]bool // CustomerID -> is processing
-	retryWaiting        map[string]bool // CustomerID -> is wait to retry
+	pending             map[string][]Job // CustomerID -> Job wait before move to ready
+	ready               ReadySlice       // Customer ready for worker to process
+	processing          map[int]Job      // OrderID -> worker claimed job
+	processingCustomers map[string]bool  // CustomerID -> is processing
+	retryWaiting        map[string]bool  // CustomerID -> is wait to retry
 	notify              chan struct{}
 	retryCounts         map[int]int // OrderID -> retry count
 	failed              map[int]Job // OrderID -> permanently failed job
@@ -188,6 +188,8 @@ func (s *Scheduler) RetryReady(customerID string) bool {
 
 	return true
 }
+
+// Make the retry item ready for worker to pickup
 func (s *Scheduler) RetryReadyItem(item RetryItem) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -198,23 +200,27 @@ func (s *Scheduler) RetryReadyItem(item RetryItem) bool {
 		return false
 	}
 
+	// strict FIFO, only retry first order and each customer only retry one order at a time
 	if len(s.pending[customerID]) == 0 || s.pending[customerID][0].OrderID != item.OrderID {
 		return false
 	}
 
+	// maximum attempt reached
 	if item.Attempt != s.retryCounts[item.OrderID] {
 		return false
 	}
 
+	// if this customer not in the ready state
 	if slices.Contains(s.ready, customerID) {
 		return false
 	}
 
+	// reset the state of this customer
 	delete(s.retryWaiting, customerID)
 	delete(s.processingCustomers, customerID)
 
+	// requeue this customer and notify worker to pick it up
 	s.ready.Push(customerID)
-
 	s.notifyLocked()
 
 	return true
@@ -317,6 +323,36 @@ func (s *Scheduler) RetryCount(orderID int) int {
 	defer s.mu.Unlock()
 
 	return s.retryCounts[orderID]
+}
+
+func (s *Scheduler) CancelWaitingRetry(customerID string, orderID int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if !s.retryWaiting[customerID] {
+		return false
+	}
+
+	// strict FIFO, only retry first order and each customer only retry one order at a time
+	if len(s.pending[customerID]) == 0 || s.pending[customerID][0].OrderID != orderID {
+		return false
+	}
+
+	jobs := s.pending[customerID]
+	jobs[0] = Job{}
+	s.pending[customerID] = jobs[1:]
+
+	delete(s.retryCounts, orderID)
+	delete(s.retryWaiting, customerID)
+	delete(s.processingCustomers, customerID)
+
+	if len(s.pending[customerID]) > 0 {
+		// requeue this customer and notify worker to pick it up
+		fmt.Println(s.pending[customerID])
+		s.ready.Push(customerID)
+		s.notifyLocked()
+	}
+	return true
 }
 
 func RunScheduler(
@@ -447,7 +483,7 @@ func RunRetryScheduler(
 				}
 
 				item := heap.Pop(retryQueue).(RetryItem)
-				scheduler.RetryReady(item.CustomerID)
+				scheduler.RetryReadyItem(item)
 			}
 
 			timerCh = resetRetryTimer(timer, retryQueue)
@@ -1421,4 +1457,239 @@ func useRetryReadyItemValidation(ctx context.Context) {
 	}
 
 	fmt.Println("PASS: Strict FIFO preserved")
+}
+
+func useRetryDeadlineEnforcement(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	scheduler := NewScheduler()
+	incoming := make(chan RetryItem, 1)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		RunRetryScheduler(ctx, incoming, scheduler)
+	}()
+
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	scheduler.Submit(Job{CustomerID: "A", OrderID: 1})
+	scheduler.Submit(Job{CustomerID: "A", OrderID: 2})
+
+	job, ok := scheduler.Next()
+	if !ok || !scheduler.Nack(job) {
+		fmt.Println("FAIL: Could not prepare A1 retry")
+		return
+	}
+
+	retryAt := time.Now().Add(250 * time.Millisecond)
+
+	incoming <- RetryItem{
+		CustomerID: "A",
+		OrderID:    1,
+		Attempt:    1,
+		RetryAt:    retryAt,
+	}
+
+	// Check that the retry has not activated early.
+	select {
+	case <-time.After(50 * time.Millisecond):
+	case <-ctx.Done():
+		fmt.Println("FAIL: Context cancelled")
+		return
+	}
+
+	if job, ok := scheduler.Next(); ok {
+		fmt.Printf(
+			"FAIL: Order %d activated before deadline\n",
+			job.OrderID,
+		)
+		return
+	}
+
+	fmt.Println("PASS: Retry not activated early")
+
+	// Wait until the retry becomes eligible.
+	job, ok = scheduler.WaitNext(ctx)
+	if !ok {
+		fmt.Println("FAIL: Retry never activated")
+		return
+	}
+
+	if job.OrderID != 1 || time.Now().Before(retryAt) {
+		fmt.Println("FAIL: Incorrect retry activation")
+		return
+	}
+
+	if !scheduler.Ack(job) {
+		fmt.Println("FAIL: ACK A1")
+		return
+	}
+
+	// A2 should become eligible after A1 succeeds.
+	job, ok = scheduler.Next()
+	if !ok || job.OrderID != 2 {
+		fmt.Println("FAIL: Expected A2")
+		return
+	}
+
+	scheduler.Ack(job)
+
+	fmt.Println("PASS: Deadline respected and FIFO preserved")
+}
+
+func useCancelWaitingRetry(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	s := NewScheduler()
+	incoming := make(chan RetryItem, 2)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		RunRetryScheduler(ctx, incoming, s)
+	}()
+
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	s.Submit(Job{CustomerID: "A", OrderID: 1})
+	s.Submit(Job{CustomerID: "A", OrderID: 2})
+	s.Submit(Job{CustomerID: "B", OrderID: 101})
+
+	// A1 fails.
+	job, ok := s.Next()
+	if !ok || job.OrderID != 1 || !s.Nack(job) {
+		fmt.Println("FAIL: NACK A1")
+		return
+	}
+
+	// B1 also fails.
+	job, ok = s.Next()
+	if !ok || job.OrderID != 101 || !s.Nack(job) {
+		fmt.Println("FAIL: NACK B1")
+		return
+	}
+
+	retryA := RetryItem{
+		CustomerID: "A",
+		OrderID:    1,
+		Attempt:    1,
+		RetryAt:    time.Now().Add(150 * time.Millisecond),
+	}
+
+	retryB := RetryItem{
+		CustomerID: "B",
+		OrderID:    101,
+		Attempt:    1,
+		RetryAt:    time.Now().Add(250 * time.Millisecond),
+	}
+
+	incoming <- retryA
+	incoming <- retryB
+
+	// Cancel A1 while its retry event is still scheduled.
+	if !s.CancelWaitingRetry("A", 1) {
+		fmt.Println("FAIL: Could not cancel A1")
+		return
+	}
+
+	fmt.Println("PASS: A1 cancelled")
+
+	// A2 should become eligible immediately.
+	job, ok = s.Next()
+	if !ok || job.OrderID != 2 {
+		fmt.Println("FAIL: A2 remained blocked")
+		return
+	}
+
+	if !s.Ack(job) {
+		fmt.Println("FAIL: ACK A2")
+		return
+	}
+
+	fmt.Println("PASS: A2 executed after cancellation")
+
+	// Old A1 retry must not reactivate Customer A.
+	// B1 should still retry normally.
+	job, ok = s.WaitNext(ctx)
+	if !ok || job.OrderID != 101 {
+		fmt.Println("FAIL: Expected B1 retry")
+		return
+	}
+
+	if !s.Ack(job) {
+		fmt.Println("FAIL: ACK B1")
+		return
+	}
+
+	if s.RetryReadyItem(retryA) {
+		fmt.Println("FAIL: Cancelled A1 reactivated")
+		return
+	}
+
+	if _, ok := s.Next(); ok {
+		fmt.Println("FAIL: Unexpected ready order")
+		return
+	}
+
+	fmt.Println("PASS: Stale A1 retry rejected")
+	fmt.Println("PASS: B1 retried independently")
+}
+
+func useCancelWaitingRetryNoPending(ctx context.Context) {
+	s := NewScheduler()
+
+	// A1 is the only job.
+	s.Submit(Job{CustomerID: "A", OrderID: 1})
+
+	job, ok := s.Next()
+	if !ok || job.OrderID != 1 {
+		fmt.Println("FAIL: Expected A1")
+		return
+	}
+
+	if !s.Nack(job) {
+		fmt.Println("FAIL: NACK A1")
+		return
+	}
+
+	if !s.CancelWaitingRetry("A", 1) {
+		fmt.Println("FAIL: Cancel A1")
+		return
+	}
+
+	// Submit a new order after cancellation.
+	s.Submit(Job{CustomerID: "A", OrderID: 2})
+
+	job, ok = s.Next()
+	if !ok {
+		fmt.Println("FAIL: Customer A is still blocked")
+		return
+	}
+
+	if job.OrderID != 2 {
+		fmt.Printf("FAIL: Expected A2, got %d\n", job.OrderID)
+		return
+	}
+
+	if !s.Ack(job) {
+		fmt.Println("FAIL: ACK A2")
+		return
+	}
+
+	if s.RetryCount(1) != 0 {
+		fmt.Println("FAIL: Cancelled order retry count remains")
+		return
+	}
+
+	fmt.Println("PASS: Customer unblocked after cancellation")
+	fmt.Println("PASS: New order processed successfully")
 }
