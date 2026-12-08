@@ -28,8 +28,9 @@ type Scheduler struct {
 	processingCustomers map[string]bool  // CustomerID -> is processing
 	retryWaiting        map[string]bool  // CustomerID -> is wait to retry
 	notify              chan struct{}
-	retryCounts         map[int]int // OrderID -> retry count
-	failed              map[int]Job // OrderID -> permanently failed job
+	retryCounts         map[int]int                // OrderID -> retry count
+	failed              map[int]Job                // OrderID -> permanently failed job
+	runningCancels      map[int]context.CancelFunc // OrderID -> cancel func
 }
 
 type ReadySlice []string
@@ -70,6 +71,7 @@ func NewScheduler() *Scheduler {
 		retryWaiting:        make(map[string]bool),
 		retryCounts:         make(map[int]int),
 		failed:              make(map[int]Job),
+		runningCancels:      make(map[int]context.CancelFunc),
 	}
 }
 
@@ -355,6 +357,47 @@ func (s *Scheduler) CancelWaitingRetry(customerID string, orderID int) bool {
 	return true
 }
 
+func (s *Scheduler) RegisterRunningCancel(
+	orderID int,
+	cancel context.CancelFunc,
+) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, ok := s.processing[orderID]; !ok {
+		return false
+	}
+
+	s.runningCancels[orderID] = cancel
+
+	return true
+}
+
+func (s *Scheduler) CancelRunningJob(orderID int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fmt.Println(s.processing)
+	if _, ok := s.processing[orderID]; !ok {
+		return false
+	}
+
+	cancel, ok := s.runningCancels[orderID]
+
+	if !ok {
+		return false
+	}
+
+	cancel()
+	return true
+}
+
+func (s *Scheduler) UnregisterRunningCancel(orderID int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	delete(s.runningCancels, orderID)
+}
+
 func RunScheduler(
 	ctx context.Context,
 	scheduler *Scheduler,
@@ -405,16 +448,41 @@ func RunScheduler(
 						sem.Release()
 						continue
 					}
+					jobCtx, cancel := context.WithCancel(ctx)
+					defer cancel()
 
 					// This ensures sem.Release() executes whenever fn returns, including during panic unwinding.
 					// An unrecovered panic would still terminate the program.
-					func() {
+					func(ctx context.Context) {
+						if ok := scheduler.RegisterRunningCancel(job.OrderID, cancel); !ok {
+							// Handle the unexpected registration failure.
+							// The claimed job must not be left in processing.
+							cancel()
+							sem.Release()
+
+							if !scheduler.Fail(job) {
+								fmt.Printf("Cannot finalize order %d\n", job.OrderID)
+							}
+
+							return
+
+						}
+
+						defer func() {
+							scheduler.UnregisterRunningCancel(job.OrderID)
+							cancel()
+						}()
+
 						err := func() error {
 							defer sem.Release()
 							return fn(ctx, job)
 						}()
-
+						if ctx.Err() != nil {
+							scheduler.Fail(job)
+							return
+						}
 						if err != nil {
+
 							fmt.Printf("Order %d failed: %v\n", job.OrderID, err)
 							if scheduler.RetryCount(job.OrderID) >= maxRetries {
 								if !scheduler.Fail(job) {
@@ -442,7 +510,7 @@ func RunScheduler(
 							return
 						}
 						scheduler.Ack(job)
-					}()
+					}(jobCtx)
 				}
 			}
 		}(i)
@@ -1692,4 +1760,229 @@ func useCancelWaitingRetryNoPending(ctx context.Context) {
 
 	fmt.Println("PASS: Customer unblocked after cancellation")
 	fmt.Println("PASS: New order processed successfully")
+}
+
+func useCancelRunningJob(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+
+	s := NewScheduler()
+	sem := NewUnboundedSemaphore(2)
+	incoming := make(chan RetryItem, 10)
+
+	s.Submit(Job{CustomerID: "A", OrderID: 1})
+	s.Submit(Job{CustomerID: "A", OrderID: 2})
+	s.Submit(Job{CustomerID: "B", OrderID: 101})
+
+	aStarted := make(chan struct{})
+	bStarted := make(chan struct{})
+	aCancelled := make(chan struct{})
+	bFinish := make(chan struct{})
+	bDone := make(chan struct{})
+
+	var a2Executed atomic.Bool
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		RunScheduler(ctx, s, sem, 2, incoming,
+			func(jobCtx context.Context, job Job) error {
+				switch job.OrderID {
+				case 1:
+					close(aStarted)
+					<-jobCtx.Done()
+					close(aCancelled)
+					return jobCtx.Err()
+
+				case 2:
+					a2Executed.Store(true)
+					return nil
+
+				case 101:
+					close(bStarted)
+
+					select {
+					case <-jobCtx.Done():
+						return jobCtx.Err()
+					case <-bFinish:
+						close(bDone)
+						return nil
+					}
+				}
+
+				return nil
+			},
+		)
+	}()
+
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	wait := func(ch <-chan struct{}, name string) bool {
+		select {
+		case <-ch:
+			return true
+		case <-ctx.Done():
+			fmt.Printf("FAIL: Timeout waiting for %s\n", name)
+			return false
+		}
+	}
+
+	if !wait(aStarted, "A1 start") ||
+		!wait(bStarted, "B1 start") {
+		return
+	}
+
+	if !s.CancelRunningJob(1) {
+		fmt.Println("FAIL: CancelRunningJob(A1)")
+		return
+	}
+
+	if !wait(aCancelled, "A1 cancellation") {
+		return
+	}
+
+	fmt.Println("PASS: A1 received cancellation")
+
+	// B1 must remain unaffected.
+	close(bFinish)
+	if !wait(bDone, "B1 completion") {
+		return
+	}
+
+	// Wait for both workers to finalize their job states.
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		s.mu.Lock()
+		_, aFailed := s.failed[1]
+		_, aProcessing := s.processing[1]
+		_, bProcessing := s.processing[101]
+		_, aRegistered := s.runningCancels[1]
+		_, bRegistered := s.runningCancels[101]
+		s.mu.Unlock()
+
+		if aFailed &&
+			!aProcessing &&
+			!bProcessing &&
+			!aRegistered &&
+			!bRegistered {
+			break
+		}
+
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			fmt.Println("FAIL: Jobs were not finalized correctly")
+			return
+		}
+	}
+
+	// A1 must not be requeued for automatic retry.
+	if s.RetryCount(1) != 0 || len(incoming) != 0 {
+		fmt.Println("FAIL: Cancelled A1 was scheduled for retry")
+		return
+	}
+
+	// A2 must remain blocked under our terminal failure policy.
+	if a2Executed.Load() {
+		fmt.Println("FAIL: A2 executed")
+		return
+	}
+
+	if _, ok := s.Next(); ok {
+		fmt.Println("FAIL: A2 should remain blocked")
+		return
+	}
+
+	// Cancellation registrations must be cleaned up.
+	if s.CancelRunningJob(1) || s.CancelRunningJob(101) {
+		fmt.Println("FAIL: Stale cancellation registration")
+		return
+	}
+
+	s.mu.Lock()
+	_, bFailed := s.failed[101]
+	bWaiting := s.retryWaiting["B"]
+	bPending := len(s.pending["B"]) > 0
+	s.mu.Unlock()
+
+	if bFailed || bWaiting || bPending {
+		fmt.Println("FAIL: B1 was not completed successfully")
+		return
+	}
+
+	fmt.Println("PASS: A1 terminal, no automatic retry")
+	fmt.Println("PASS: A2 remains blocked")
+	fmt.Println("PASS: B1 completed independently")
+	fmt.Println("PASS: Cancellation functions cleaned up")
+}
+
+func useRunningCancelCleanup(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	s := NewScheduler()
+	sem := NewUnboundedSemaphore(1)
+	incoming := make(chan RetryItem, 1)
+
+	s.Submit(Job{CustomerID: "A", OrderID: 1})
+
+	executed := make(chan struct{})
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		RunScheduler(ctx, s, sem, 1, incoming,
+			func(ctx context.Context, job Job) error {
+				close(executed)
+				return nil
+			},
+		)
+	}()
+
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	select {
+	case <-executed:
+	case <-ctx.Done():
+		fmt.Println("FAIL: A1 did not execute")
+		return
+	}
+
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		s.mu.Lock()
+		_, processing := s.processing[1]
+		_, registered := s.runningCancels[1]
+		s.mu.Unlock()
+
+		if !processing && !registered {
+			break
+		}
+
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			fmt.Println("FAIL: Cancellation registration not cleaned up")
+			return
+		}
+	}
+
+	if s.CancelRunningJob(1) {
+		fmt.Println("FAIL: Completed job can still be cancelled")
+		return
+	}
+
+	fmt.Println("PASS: Completed job unregistered")
+	fmt.Println("PASS: Worker remains reusable")
 }

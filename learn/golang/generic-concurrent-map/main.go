@@ -24,6 +24,8 @@ func main() {
 	// useRetryChannelBackpressure(ctx)
 	// useRetryReadyItemValidation(ctx)
 	// useRetryDeadlineEnforcement(ctx)
-	useCancelWaitingRetry(ctx)
-	useCancelWaitingRetryNoPending(ctx)
+	// useCancelWaitingRetry(ctx)
+	// useCancelWaitingRetryNoPending(ctx)
+	useCancelRunningJob(ctx)
+	useRunningCancelCleanup(ctx)
 }
